@@ -46,6 +46,7 @@ from streaming_asr.events import ASREvent, ASREventType
 from streaming_asr.inference.onnx_engine import ONNXASREngine
 from streaming_asr.metrics import MetricsCollector
 from streaming_asr.preprocessing.filterbank import Preprocessor
+from streaming_asr.recognition import CTCRecognizer, Recognizer
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ class SegmentedASRPipeline:
         config: StreamingASRConfig,
         engine: Optional[ONNXASREngine] = None,
         final_decoder: Optional[FinalDecoder] = None,
+        recognizer: Optional[Recognizer] = None,
     ) -> None:
         self.config = config
         self.settings = config.segmentation
@@ -142,6 +144,14 @@ class SegmentedASRPipeline:
             vocabulary=self.vocabulary, blank_id=config.resolved_blank_id
         )
         self._final_decoder = final_decoder
+        # The only model-aware object in the segmenter. Swapping it is how a
+        # transducer plugs in without forking any of the segmentation logic.
+        self.recognizer: Recognizer = recognizer or CTCRecognizer(
+            decode_logits=self._decode,
+            greedy=self.greedy,
+            final_decoder=lambda: self.final_decoder,
+            use_final_beam=lambda: self.config.final_beam_decode,
+        )
         self.detector = SpeechDetector(
             threshold=self.settings.energy_threshold, sample_rate=config.sample_rate
         )
@@ -352,19 +362,16 @@ class SegmentedASRPipeline:
         """
         started = time.perf_counter()
         audio = self._buffer_audio()
-        logits, preprocess_time, inference_time = self._decode(audio)
-
-        decode_start = time.perf_counter()
-        self._partial_text = self.greedy.decode_text(logits)
-        decode_time = time.perf_counter() - decode_start
+        recognition = self.recognizer.recognize_partial(audio)
+        self._partial_text = recognition.text
 
         self._last_partial_cost = time.perf_counter() - started
         self._last_partial_audio_time = self._audio_time
 
         self.metrics.record_window(
-            preprocess_time=preprocess_time,
-            inference_time=inference_time,
-            decode_time=decode_time,
+            preprocess_time=recognition.preprocess_time,
+            inference_time=recognition.inference_time,
+            decode_time=recognition.decode_time,
             tracker_time=0.0,
             chunk_capture_time=chunk.capture_time or None,
         )
@@ -439,17 +446,12 @@ class SegmentedASRPipeline:
             return None
 
         start = time.perf_counter()
-        logits, _, inference_time = self._decode(audio)
-
-        if self.config.final_beam_decode:
-            result = self.final_decoder.decode(logits)
-            text, decoder, used_lm = result.text, result.backend, result.used_lm
-        else:
-            text, decoder, used_lm = self.greedy.decode_text(logits), "greedy", False
+        recognition = self.recognizer.recognize_authoritative(audio)
+        text, decoder, used_lm = recognition.text, recognition.decoder, recognition.used_lm
 
         elapsed = time.perf_counter() - start
         self.metrics.record_segment(elapsed)
-        self.metrics.final_inference_time += inference_time
+        self.metrics.final_inference_time += recognition.inference_time
 
         end_time = self._audio_time - self._trailing_silence if not forced else self._audio_time
         segment = SegmentResult(

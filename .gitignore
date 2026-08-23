@@ -57,4 +57,8 @@ Thumbs.db
 
 # The checkpoint's token table: model-derived data. Regenerate it with
 # tools/extract_vocabulary.py --nemo model.nemo --out vocab.txt --verify model.onnx
-vocab.txt
+vocab*.txt
+
+# Downloaded model directories. The checkpoint itself is caught by *.nemo, but
+# the model card and LFS attributes shipped beside it are not project source.
+indicconformer_hybrid_hi/

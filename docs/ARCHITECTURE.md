@@ -257,6 +257,57 @@ speech before enabling or dismissing it.**
 
 ---
 
+## 5a. The seam between segmentation and the model
+
+The segmenter — trailing-silence tracking, forced cuts, leading-silence trim,
+partial rate limiting — is model-agnostic, and it is the most-debugged code in
+the repository. It is also **already duplicated once**: `segmented.py` and
+`streaming_asr_lite/pipeline.py` are the same logic, forked because the former
+pulls torch at import time.
+
+A transducer must not become the third copy. Only three points in the segmenter
+ever cared what the acoustic model was, and they now sit behind one interface
+([`recognition.py`](../streaming_asr/recognition.py)):
+
+```python
+class Recognizer(Protocol):
+    def recognize_partial(self, audio) -> Recognition: ...
+    def recognize_authoritative(self, audio) -> Recognition: ...
+```
+
+**The contract is text, not logits.** That distinction is the whole point. The
+pipeline previously reached straight for a `(1, T, V)` CTC posterior matrix,
+which a transducer does not have — it has an encoder output, a prediction
+network and a joint, and decoding is a sequential loop. Anything built on
+"logits are the universal currency" cannot accept one.
+
+**Two methods, not one flag**, because the distinction is real and a hybrid
+checkpoint exploits it directly. Partials are provisional, replaced wholesale,
+and emitted many times per segment — measured at ~96 % of all compute
+([`PROJECT_REPORT.md` §6.3](PROJECT_REPORT.md)), so they decide capacity. The
+authoritative decode runs once per segment and is what the transcript is built
+from. For CTC both share a forward pass and differ only in the decoder. For a
+hybrid RNNT-CTC checkpoint they need share nothing: the cheap CTC head can serve
+partials while the transducer produces the authoritative text.
+
+`CTCRecognizer` holds no model of its own — the forward pass arrives as a
+callable and the decoders are passed in already built, so a server constructs
+them once and every session shares them. The final decoder is a *callable*
+rather than an instance to preserve laziness: building it can mean reading a
+multi-gigabyte KenLM binary, and a greedy-configured pipeline must never pay
+that. The beam flag is likewise a predicate, read per call, because it is
+flipped on live pipelines.
+
+The windowed pipeline refuses a recognizer outright. It decodes logits directly
+for hypothesis stabilisation, so a text-only interface cannot drive it — better
+to raise than to accept the argument and ignore it.
+
+The property that keeps this honest is a test: a scripted recogniser that never
+touches ONNX drives a full stream end to end, producing segments and finals. If
+that works, so will a transducer.
+
+---
+
 ## 6. Preprocessing fidelity
 
 The mel frontend must match training/export exactly; a mismatch degrades

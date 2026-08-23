@@ -72,8 +72,15 @@ def build_pipeline(
     config: StreamingASRConfig,
     engine: Optional[Any] = None,
     final_decoder: Optional[Any] = None,
+    recognizer: Optional[Any] = None,
 ) -> Any:
-    """Pipeline for the configured runtime and pipeline kind."""
+    """Pipeline for the configured runtime and pipeline kind.
+
+    ``recognizer`` overrides how a span becomes text while leaving the
+    segmentation untouched -- the seam a transducer plugs into. Only the
+    segmented pipelines accept one; the windowed pipeline is CTC-only and is no
+    longer the default.
+    """
     if config.runtime not in ("lite", "torch"):
         raise ValueError(f"unknown runtime {config.runtime!r}; expected lite or torch")
 
@@ -91,12 +98,21 @@ def build_pipeline(
             frontend_path=resolve_frontend_path(config),
             engine=engine,
             final_decoder=final_decoder,
+            recognizer=recognizer,
         )
 
     if config.pipeline == "segmented":
         from streaming_asr.segmented import SegmentedASRPipeline
 
-        return SegmentedASRPipeline(config, engine=engine, final_decoder=final_decoder)
+        return SegmentedASRPipeline(
+            config, engine=engine, final_decoder=final_decoder, recognizer=recognizer
+        )
+
+    if recognizer is not None:
+        raise ValueError(
+            "the windowed pipeline decodes CTC logits directly and cannot take a "
+            "recognizer; use pipeline='segmented'"
+        )
 
     from streaming_asr.pipeline import StreamingASRPipeline
 
