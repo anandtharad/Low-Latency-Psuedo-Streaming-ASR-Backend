@@ -119,23 +119,29 @@ class LiteSegmentedPipeline:
         self.settings = config.segmentation
         self.vocabulary = config.ensure_blank_in_vocabulary()
 
-        if engine is None:
-            if not config.onnx_model_path:
-                raise ValueError("config.onnx_model_path is required")
-            engine = LiteONNXEngine(
-                model_path=config.onnx_model_path,
-                providers=config.providers,
-                intra_op_threads=config.intra_op_threads,
+        # A supplied recogniser owns the model outright -- it may not even be a
+        # single ONNX graph (a transducer export is three), and there would be
+        # no `onnx_model_path` to build one from. Everything the pipeline used
+        # the engine and frontend for now lives behind that seam.
+        if recognizer is None:
+            if engine is None:
+                if not config.onnx_model_path:
+                    raise ValueError("config.onnx_model_path is required")
+                engine = LiteONNXEngine(
+                    model_path=config.onnx_model_path,
+                    providers=config.providers,
+                    intra_op_threads=config.intra_op_threads,
+                )
+            # Share the encoder's providers: on CUDA this keeps the features in
+            # device memory between the two sessions.
+            self.preprocessor = OnnxMelFrontend(
+                frontend_path,
+                providers=engine.active_providers,
+                hop_duration=config.preprocessing.hop_duration,
             )
+        else:
+            self.preprocessor = None
         self.engine = engine
-
-        # Share the encoder's providers: on CUDA this keeps the features in
-        # device memory between the two sessions.
-        self.preprocessor = OnnxMelFrontend(
-            frontend_path,
-            providers=engine.active_providers,
-            hop_duration=config.preprocessing.hop_duration,
-        )
         self.greedy = GreedyCTCDecoder(
             vocabulary=self.vocabulary, blank_id=config.resolved_blank_id
         )
@@ -221,7 +227,16 @@ class LiteSegmentedPipeline:
     def warmup(self, iterations: int = 2) -> None:
         samples = int(min(self.settings.max_segment_duration, 4.0)
                       * self.config.sample_rate)
-        features, _ = self.preprocessor(np.zeros((1, samples), dtype=np.float32))
+        silence = np.zeros((1, samples), dtype=np.float32)
+
+        if self.engine is None:
+            # An injected recogniser owns the model, so warm it the only way
+            # that works for any of them: run the path a partial will take.
+            for _ in range(max(1, iterations)):
+                self.recognizer.recognize_partial(silence[0])
+            return
+
+        features, _ = self.preprocessor(silence)
         self.engine.warmup(
             n_mels=int(features.shape[1]), n_frames=int(features.shape[2]),
             iterations=iterations,
@@ -246,6 +261,7 @@ class LiteSegmentedPipeline:
 
         is_speech, _ = self.detector.update(samples)
         if is_speech:
+            self.metrics.mark_first_speech()
             self._speech_samples += samples.size
             self._trailing_silence = 0.0
         else:

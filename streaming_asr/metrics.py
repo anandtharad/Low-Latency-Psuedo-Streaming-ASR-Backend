@@ -87,6 +87,9 @@ class MetricsCollector:
     # --- wall-clock anchors ---
     session_start: float = field(default_factory=time.perf_counter)
     first_audio_wall: Optional[float] = None
+    #: When the detector first reported speech. Anchors the responsiveness
+    #: figure, which must not count silence the speaker spent not talking.
+    first_speech_wall: Optional[float] = None
     first_partial_wall: Optional[float] = None
     endpoint_wall: Optional[float] = None
     final_wall: Optional[float] = None
@@ -144,6 +147,10 @@ class MetricsCollector:
         if self.first_audio_wall is None:
             self.first_audio_wall = time.perf_counter()
 
+    def mark_first_speech(self) -> None:
+        if self.first_speech_wall is None:
+            self.first_speech_wall = time.perf_counter()
+
     def mark_first_partial(self) -> None:
         if self.first_partial_wall is None:
             self.first_partial_wall = time.perf_counter()
@@ -195,10 +202,29 @@ class MetricsCollector:
 
     @property
     def first_partial_latency(self) -> Optional[float]:
-        """Wall-clock seconds from first audio to first partial transcript."""
+        """Wall-clock seconds from first audio to first partial transcript.
+
+        Includes any silence before the speaker started, which on a live
+        microphone is however long they took to say something. Kept as-is
+        because every figure recorded in ``PROJECT_REPORT.md`` is measured this
+        way; :attr:`speech_to_first_partial` is the responsiveness number.
+        """
         if self.first_audio_wall is None or self.first_partial_wall is None:
             return None
         return self.first_partial_wall - self.first_audio_wall
+
+    @property
+    def speech_to_first_partial(self) -> Optional[float]:
+        """Wall-clock seconds from the first *speech* to the first partial.
+
+        What a speaker actually experiences as responsiveness. Measured on a
+        file with 640 ms of lead-in, ``first_partial_latency`` read 778 ms while
+        this read ~160 ms -- the difference was entirely silence nobody was
+        waiting through.
+        """
+        if self.first_speech_wall is None or self.first_partial_wall is None:
+            return None
+        return max(0.0, self.first_partial_wall - self.first_speech_wall)
 
     @property
     def finalization_latency(self) -> Optional[float]:
@@ -308,6 +334,8 @@ class MetricsCollector:
         }
         if self.first_partial_latency is not None:
             data["first_partial_latency"] = round(self.first_partial_latency, 4)
+        if self.speech_to_first_partial is not None:
+            data["speech_to_first_partial"] = round(self.speech_to_first_partial, 4)
         if self.finalization_latency is not None:
             data["finalization_latency"] = round(self.finalization_latency, 4)
         if self.response_latency is not None:
@@ -319,8 +347,14 @@ class MetricsCollector:
     def render(self) -> str:
         s = self.snapshot()
         lines = [
-            f"  first_partial_latency : {s.get('first_partial_latency', float('nan')):.4f} s",
+            f"  first_partial_latency : {s.get('first_partial_latency', float('nan')):.4f} s"
+            f"   (from first audio, silence included)",
         ]
+        if s.get("speech_to_first_partial") is not None:
+            lines.append(
+                f"  speech_to_first_partial: {s['speech_to_first_partial']:.4f} s"
+                f"   <- responsiveness"
+            )
 
         if self.segment_decode_times.count:
             # Segmented pipeline: report what the speaker actually waits for.

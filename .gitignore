@@ -62,3 +62,7 @@ vocab*.txt
 # Downloaded model directories. The checkpoint itself is caught by *.nemo, but
 # the model card and LFS attributes shipped beside it are not project source.
 indicconformer_hybrid_hi/
+
+# SraVaani export: checkpoint, ONNX graphs, tokenizer and the vendor sample.
+# Same reasoning as indicconformer_hybrid_hi -- model data, not project source.
+sravaani/

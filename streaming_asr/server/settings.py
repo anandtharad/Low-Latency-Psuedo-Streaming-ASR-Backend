@@ -87,11 +87,18 @@ def config_from_env() -> StreamingASRConfig:
         logger.info("Loaded base configuration from %s", config_file)
 
     model_path = _get("MODEL_PATH", base.get("onnx_model_path"))
-    if not model_path:
+    transducer_dir = _get("TRANSDUCER_DIR")
+    if not model_path and not transducer_dir:
         raise ValueError(
-            "ASR_MODEL_PATH is required (path to the exported Conformer-CTC .onnx)"
+            "ASR_MODEL_PATH is required (path to the exported Conformer-CTC "
+            ".onnx), or ASR_TRANSDUCER_DIR for a transducer export"
         )
-    _require_readable(model_path, "ASR_MODEL_PATH")
+    if model_path:
+        _require_readable(model_path, "ASR_MODEL_PATH")
+    else:
+        # A transducer export is three graphs; the pool loads them by name from
+        # the directory and there is no single model file to point at.
+        model_path = ""
 
     lm_path = _require_readable(_get("LM_PATH", base.get("lm_path")), "ASR_LM_PATH")
     lexicon_path = _require_readable(
@@ -171,6 +178,10 @@ def server_settings() -> dict[str, Any]:
         "host": _get("HOST", "0.0.0.0"),
         "port": _get_int("PORT", 8000),
         "max_concurrent_streams": _get_int("MAX_CONCURRENT_STREAMS", 4),
+        # Directory of a transducer export (encoder / decoder_joint / ctc).
+        # When set it replaces the single-graph CTC model entirely -- there is
+        # no ASR_MODEL_PATH in that world.
+        "transducer_dir": _get("TRANSDUCER_DIR"),
         "max_upload_seconds": _get_float("MAX_UPLOAD_SEC", 300.0),
         "log_level": _get("LOG_LEVEL", "info"),
     }

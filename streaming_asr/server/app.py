@@ -55,7 +55,11 @@ async def lifespan(app: FastAPI):
     global POOL
     settings = server_settings()
     config = config_from_env()
-    POOL = ModelPool(config, max_concurrent_streams=settings["max_concurrent_streams"])
+    POOL = ModelPool(
+        config,
+        max_concurrent_streams=settings["max_concurrent_streams"],
+        transducer_dir=settings.get("transducer_dir"),
+    )
     logger.info(
         "Service ready on %s:%s (%d concurrent streams max)",
         settings["host"], settings["port"], settings["max_concurrent_streams"],
@@ -401,6 +405,11 @@ async def _feed(
                 "transcript": event.committed_text,
                 "decoder": event.decoder,
                 "used_lm": event.used_lm,
+                # A microphone session is open-ended: it ends when the caller
+                # disconnects, which may never reach the end-of-stream final
+                # below. Without metrics here, a live session reports none at
+                # all.
+                "metrics": event.metrics,
             })
         elif event.type is ASREventType.ENDPOINT:
             await websocket.send_json({

@@ -74,6 +74,29 @@ def cmd_batch(args: argparse.Namespace) -> int:
 # ---- WebSocket -----------------------------------------------------------
 
 
+def _print_metrics(metrics: dict) -> None:
+    """Shared by the file and microphone paths so they cannot drift apart.
+
+    The two latency figures answer different questions and are both worth
+    seeing. ``first_partial_latency`` counts from the first audio byte, so it
+    includes however long the speaker stayed silent -- on a microphone that is
+    however long you took to start talking, which can be seconds and says
+    nothing about the service. ``speech_to_first_partial`` counts from speech
+    onset and is the responsiveness number.
+    """
+    if not metrics:
+        return
+    print(f"  first_partial_latency  : {metrics.get('first_partial_latency')}s"
+          f"  (from first audio, includes any lead-in silence)")
+    if metrics.get("speech_to_first_partial") is not None:
+        print(f"  speech_to_first_partial: {metrics['speech_to_first_partial']}s"
+              f"  <- what a speaker experiences")
+    print(f"  RTF                    : {metrics.get('rtf')}")
+    if metrics.get("response_latency") is not None:
+        print(f"  segment response       : {metrics['response_latency']}s"
+              f"  (silence wait + decode)")
+
+
 async def _stream(url: str, blocks, chunk_period: float, real_time: bool) -> int:
     import websockets
 
@@ -104,7 +127,9 @@ async def _stream(url: str, blocks, chunk_period: float, real_time: bool) -> int
                           f"{' ' * 30}")
                     last = ""
                 elif kind == "final" and not event.get("end_of_stream"):
-                    print(f"[{event['t']:6.2f}s] TURN FINAL: {event['text']!r}\n")
+                    print(f"[{event['t']:6.2f}s] TURN FINAL: {event['text']!r}")
+                    _print_metrics(event.get("metrics", {}))
+                    print()
                 elif kind == "endpoint":
                     print(f"\n[endpoint] {event['reason']}")
                 elif kind == "final":
@@ -112,10 +137,7 @@ async def _stream(url: str, blocks, chunk_period: float, real_time: bool) -> int
                     print(f"TRANSCRIPT ({event['decoder']}, lm={event['used_lm']}):")
                     print(f"  {event['transcript']!r}")
                     print("=" * 64)
-                    metrics = event.get("metrics", {})
-                    print(f"  first_partial_latency: "
-                          f"{metrics.get('first_partial_latency')}s")
-                    print(f"  RTF                  : {metrics.get('rtf')}")
+                    _print_metrics(event.get("metrics", {}))
                     done.set()
                     return
                 elif kind == "error":
@@ -217,10 +239,17 @@ def cmd_mic(args: argparse.Namespace) -> int:
                         last = ""
                     elif kind == "final" and not event.get("end_of_stream"):
                         # A turn ended on silence -- the session continues.
-                        print(f"  TURN: {event['text']!r}\n")
+                        # Metrics are printed per turn here rather than only at
+                        # the end: a microphone session is open-ended and may
+                        # be stopped with Ctrl+C, which never reaches the
+                        # end-of-stream final below.
+                        print(f"  TURN: {event['text']!r}")
+                        _print_metrics(event.get("metrics", {}))
+                        print()
                         last = ""
                     elif kind == "final":
                         print(f"\n\nTRANSCRIPT: {event['transcript']!r}")
+                        _print_metrics(event.get("metrics", {}))
                         finished.set()
                         return
                     elif kind == "error":

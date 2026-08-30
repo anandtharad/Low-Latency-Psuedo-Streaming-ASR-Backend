@@ -81,10 +81,33 @@ class PoolStatus:
 class ModelPool:
     """Holds the loaded model for the lifetime of the process."""
 
-    def __init__(self, config: StreamingASRConfig, max_concurrent_streams: int = 4) -> None:
+    def __init__(
+        self,
+        config: StreamingASRConfig,
+        max_concurrent_streams: int = 4,
+        transducer_dir: Optional[str] = None,
+    ) -> None:
         started = time.perf_counter()
         self.config = config
         self.max_concurrent_streams = max_concurrent_streams
+        self.recognizer = None
+        self.engine = None
+        self.placement = None
+        self._final_decoder: Optional[FinalDecoder] = None
+
+        if transducer_dir:
+            # A transducer export is three graphs, not one, so there is no
+            # single `onnx_model_path` and no CTC engine to build. The
+            # recogniser owns all of it and is shared across streams: ORT
+            # sessions are thread-safe for run(), and nothing else in it is
+            # mutable per call.
+            self._init_transducer(transducer_dir)
+            self._active = 0
+            self._active_lock = threading.Lock()
+            self.load_seconds = time.perf_counter() - started
+            self._warmup()
+            logger.info("Transducer ready in %.2fs", self.load_seconds)
+            return
 
         if not config.onnx_model_path:
             raise ValueError("onnx_model_path is required")
@@ -116,7 +139,6 @@ class ModelPool:
         # Build the final decoder eagerly. Deferring it would move a
         # multi-second KenLM load onto the first user's request instead of
         # startup, and hide a missing-file error until then.
-        self._final_decoder: Optional[FinalDecoder] = None
         if config.final_beam_decode:
             self._final_decoder = LockedFinalDecoder(build_final_decoder(config))
             logger.info(
@@ -143,6 +165,22 @@ class ModelPool:
 
     # ---- per-stream state ------------------------------------------------
 
+    def _init_transducer(self, onnx_dir: str) -> None:
+        from streaming_asr_transducer.recognizer import build_sravaani_recognizer
+
+        logger.info("Loading transducer export from %s", onnx_dir)
+        self.recognizer = build_sravaani_recognizer(
+            onnx_dir=onnx_dir,
+            vocabulary=self.config.ensure_blank_in_vocabulary(),
+            providers=self.config.providers,
+            frontend_path=self.config.frontend_path or "fixtures/frontend_128.onnx",
+        )
+        logger.info(
+            "Transducer: providers=%s, partials on the %s head",
+            self.recognizer.engine.active_providers,
+            "auxiliary CTC" if self.recognizer.partials_use_ctc else "transducer",
+        )
+
     def new_pipeline(self):
         """Create an isolated pipeline sharing the loaded model.
 
@@ -150,6 +188,8 @@ class ModelPool:
         """
         from streaming_asr_lite.factory import build_pipeline
 
+        if self.recognizer is not None:
+            return build_pipeline(self.config, recognizer=self.recognizer)
         return build_pipeline(
             self.config, engine=self.engine, final_decoder=self._final_decoder
         )
@@ -184,6 +224,32 @@ class ModelPool:
     # ---- introspection ---------------------------------------------------
 
     def status(self) -> PoolStatus:
+        if self.recognizer is not None:
+            engine = self.recognizer.engine
+            return PoolStatus(
+                ready=True,
+                model_path=str(getattr(engine.encoder, "_model_path", "transducer")),
+                runtime="transducer-tdt",
+                frontend_device="onnx",
+                providers=engine.active_providers,
+                gpu=None,
+                zero_copy=False,
+                decoder_backend=(
+                    "tdt + ctc-aux partials" if self.recognizer.partials_use_ctc
+                    else "tdt"
+                ),
+                used_lm=False,
+                # The encoder reports its own subsampling only after a forward
+                # pass; it is a property of the export, not of the pool.
+                subsampling_factor=None,
+                vocab_size=len(self.config.ensure_blank_in_vocabulary()),
+                stateless_graph=True,
+                load_seconds=round(self.load_seconds, 3),
+                active_streams=self.active_streams,
+                max_concurrent_streams=self.max_concurrent_streams,
+                total_model_calls=0,
+            )
+
         report = self.engine.graph_report
         decoder = self._final_decoder
         return PoolStatus(

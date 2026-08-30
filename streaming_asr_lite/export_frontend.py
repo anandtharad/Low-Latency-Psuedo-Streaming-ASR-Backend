@@ -230,15 +230,25 @@ def main() -> int:
     parser.add_argument("--tolerance", type=float, default=1e-3,
                         help="max acceptable absolute deviation, in units of "
                              "feature standard deviations")
+    parser.add_argument("--features", type=int, default=None,
+                        help="mel bands. Must match the model's own "
+                             "preprocessor: 80 for Conformer-large, 128 for "
+                             "SraVaani. A mismatch degrades accuracy silently, "
+                             "with no error anywhere -- check with "
+                             "tools/inspect_checkpoint.py")
     args = parser.parse_args()
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
+    from dataclasses import replace
+
     from streaming_asr.config import PreprocessingConfig
 
     config = PreprocessingConfig()
+    if args.features is not None:
+        config = replace(config, features=args.features)
     print(f"frontend: {config.features} mels, {config.n_fft}-point FFT, "
           f"{config.n_window_size}/{config.n_window_stride} window/hop\n")
 

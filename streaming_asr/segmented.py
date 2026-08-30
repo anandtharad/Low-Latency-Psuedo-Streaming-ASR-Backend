@@ -257,6 +257,7 @@ class SegmentedASRPipeline:
         is_speech, _ = self.detector.update(samples)
         chunk_duration = samples.size / self.config.sample_rate
         if is_speech:
+            self.metrics.mark_first_speech()
             self._speech_samples += samples.size
             self._trailing_silence = 0.0
         else:
