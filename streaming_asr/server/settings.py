@@ -182,6 +182,10 @@ def server_settings() -> dict[str, Any]:
         # When set it replaces the single-graph CTC model entirely -- there is
         # no ASR_MODEL_PATH in that world.
         "transducer_dir": _get("TRANSDUCER_DIR"),
+        # Seconds between idle keep-alive pings. 0 disables. Only starts on a
+        # GPU provider, where an idle card downclocks and costs the first
+        # caller ~670 ms; CPU does not behave this way.
+        "keepalive_seconds": _get_float("KEEPALIVE_SEC", 5.0),
         "max_upload_seconds": _get_float("MAX_UPLOAD_SEC", 300.0),
         "log_level": _get("LOG_LEVEL", "info"),
     }

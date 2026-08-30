@@ -86,12 +86,15 @@ class ModelPool:
         config: StreamingASRConfig,
         max_concurrent_streams: int = 4,
         transducer_dir: Optional[str] = None,
+        keepalive_seconds: float = 5.0,
     ) -> None:
         started = time.perf_counter()
         self.config = config
         self.max_concurrent_streams = max_concurrent_streams
         self.recognizer = None
         self.engine = None
+        self._keepalive = None
+        self._keepalive_stop: Optional[threading.Event] = None
         self.placement = None
         self._final_decoder: Optional[FinalDecoder] = None
 
@@ -106,6 +109,7 @@ class ModelPool:
             self._active_lock = threading.Lock()
             self.load_seconds = time.perf_counter() - started
             self._warmup()
+            self._start_keepalive(keepalive_seconds)
             logger.info("Transducer ready in %.2fs", self.load_seconds)
             return
 
@@ -151,7 +155,75 @@ class ModelPool:
         self.load_seconds = time.perf_counter() - started
 
         self._warmup()
+        self._start_keepalive(keepalive_seconds)
         logger.info("Model ready in %.2fs", self.load_seconds)
+
+    def _start_keepalive(self, interval: float) -> None:
+        """Hold the GPU's clocks up while no stream is running.
+
+        A CUDA card downclocks hard when idle, and the first inference after a
+        gap runs at the idle clock. Measured on a GTX 1650 after 30 s idle:
+        **671 ms against 39 ms hot**, with the SM clock at 360 MHz instead of
+        1590. It decays over the next few calls as the clock ramps.
+
+        ``_warmup`` cannot help: it runs once at startup, and by the time a
+        caller arrives a minute later the card has long since dropped. This is
+        exactly the shape of a conversational service -- mostly idle, so *every*
+        real user arrives after a gap and pays it. It is also invisible to any
+        benchmark that runs back to back, which is why it went unnoticed until
+        a live microphone showed 1.4 s where a file showed 0.2 s.
+
+        Measured recovery after 30 s idle, by ping interval: 8 s -> 277 ms,
+        5 s -> 202 ms, 2 s -> 142 ms. 5 s is the default: most of the benefit
+        at roughly 1% duty cycle.
+
+        CPU providers do not behave this way, so this does not start for them.
+        """
+        if interval <= 0:
+            return
+
+        providers = (
+            self.recognizer.engine.active_providers if self.recognizer is not None
+            else self.engine.active_providers
+        )
+        if not any("CUDA" in p or "Tensorrt" in p or "ROCM" in p for p in providers):
+            logger.info("keep-alive not needed on %s", ", ".join(providers))
+            return
+
+        self._keepalive_stop = threading.Event()
+        self._keepalive = threading.Thread(
+            target=self._keepalive_loop, args=(interval,),
+            name="asr-keepalive", daemon=True,
+        )
+        self._keepalive.start()
+        logger.info(
+            "keep-alive every %.1fs while idle (a cold GPU costs ~670ms on the "
+            "first request)", interval,
+        )
+
+    def _keepalive_loop(self, interval: float) -> None:
+        # Short enough to be nearly free, long enough that the card registers
+        # work. The result is discarded; only the clock matters.
+        silence = np.zeros(int(0.32 * self.config.sample_rate), dtype=np.float32)
+        complained = False
+
+        while not self._keepalive_stop.wait(interval):
+            if self.active_streams:
+                continue  # real traffic is keeping it warm already
+            try:
+                if self.recognizer is not None:
+                    self.recognizer.recognize_partial(silence)
+                else:
+                    self.engine.warmup(
+                        n_mels=self.config.preprocessing.features,
+                        n_frames=32, iterations=1,
+                    )
+            except Exception as exc:  # pragma: no cover - defensive
+                # Never let this kill the thread or spam the log: it is a
+                # latency optimisation, not a correctness requirement.
+                if not complained:
+                    logger.warning("keep-alive ping failed, continuing: %s", exc)
+                    complained = True
 
     def _warmup(self) -> None:
         """Run the model once so the first request is not an outlier.
@@ -282,4 +354,11 @@ class ModelPool:
         )
 
     def close(self) -> None:
-        self.engine.close()
+        if self._keepalive_stop is not None:
+            self._keepalive_stop.set()
+        if self._keepalive is not None:
+            # Bounded: the loop only ever waits on the stop event or runs one
+            # short inference, so this cannot hang shutdown.
+            self._keepalive.join(timeout=10.0)
+        if self.engine is not None:
+            self.engine.close()
