@@ -229,6 +229,9 @@ for problems that only exist when a human is waiting.
 streaming_asr/            reference implementation (torch frontend)
 ├── segmented.py          pause-segmented pipeline — the default
 ├── pipeline.py           rolling-window pipeline — superseded, kept for comparison
+├── recognition.py        the seam: audio span → text. CTC and transducer
+│                         implement it; the segmenter knows nothing else
+├── vad.py                speech detection — energy gate or Silero, by config
 ├── config.py             every tunable, nothing hard-coded downstream
 ├── audio/                sources, container/codec decoding, microphone
 ├── preprocessing/        mel frontend, ported faithfully from the reference
@@ -242,8 +245,15 @@ streaming_asr_lite/       torch-free runtime — 68 MB vs 425 MB
 ├── export_frontend.py    mel frontend → ONNX, with numeric verification
 ├── frontend.py, engine.py, audio.py, pipeline.py, factory.py
 
-tools/                    vocabulary extraction, alignment fidelity,
-                          transport parity, real-audio WER, synthetic fixtures
+streaming_asr_transducer/ transducer decoding (SraVaani TDT; RNNT later)
+├── engine.py             the three exported graphs: encoder, decoder_joint, ctc
+├── greedy_tdt.py         token-and-duration greedy loop
+└── recognizer.py         hybrid: aux CTC head for partials, TDT for segments
+
+tools/                    vocabulary extraction, alignment fidelity, transport
+                          parity, real-audio WER, per-duration profiling,
+                          checkpoint inspection, quantisation comparison,
+                          microphone onset diagnostics, synthetic fixtures
 tests/                    unit + integration suite
 tests/load/               concurrency and load framework — simultaneous
                           WebSocket users, latency percentiles, saturation
@@ -526,6 +536,13 @@ recording built from Common Voice clips, greedy decoding, and audio paced at
 wall-clock speed. Regenerate all of it with
 [`scripts/benchmark_all.sh`](../scripts/benchmark_all.sh). Detail and method are
 in §6.2–6.8.
+
+**§6.9 onwards covers a second model family** — SraVaani, a FastConformer
+TDT-CTC hybrid over 65 Indian languages — plus three findings that apply to
+both: an idle GPU costs the first caller **670 ms** (§6.10), INT8 is **2.8×
+smaller at 0.00 % drift** (§6.11), and a trained VAD buys **lower latency and
+better boundaries at once** (§6.12). End-to-end that path went **1379 → 411 ms**
+(§6.13).
 
 #### The two metrics, and why they disagree
 
@@ -960,6 +977,146 @@ The one number to carry to a new machine is not a concurrency figure — it is t
 see ~1.2 s; let it reach 90 % and they see 3.4 s *while RTF still reads 0.9 and
 looks healthy*. Set `ASR_MAX_CONCURRENT_STREAMS` from that, measured on the real
 box.
+
+### 6.9 A second model family: SraVaani, a TDT transducer
+
+Everything above is CTC. The pipeline now also runs **SraVaani-1.0** — a
+FastConformer hybrid whose primary head is a Token-and-Duration Transducer, on
+65 Indian languages.
+
+Nothing in the segmenter changed. The pause logic used to reach directly for a
+`(1, T, V)` CTC posterior matrix, which a transducer does not have, so that
+dependency was replaced by [`recognition.py`](../streaming_asr/recognition.py):
+the segmenter asks for **text**, and what produced it is the implementation's
+business. Every measurement in §6.2–6.8 was re-run unchanged afterwards.
+
+**The hybrid split is the point.** Partials are ~96 % of all compute (§6.3), and
+the model has two heads over one encoder:
+
+| | decode cost | output on the same clip |
+|---|---|---|
+| TDT (segments) | 79 ms | `observed phoebe` |
+| auxiliary CTC (partials) | **6 ms** | `observ phobe` |
+
+They share the encoder forward, so a partial costs one extra matmul on work
+that had to happen anyway. On a pure transducer a partial would pay a joint call
+per encoder frame instead — which is what made transducer partials look
+unaffordable before measuring.
+
+**TDT is cheaper than RNNT** because it predicts how far to advance alongside
+each token: **63 joint calls where an RNNT makes 93** on the same 93-frame
+utterance. Verified bit-identical against the vendor's reference decoder — same
+58 tokens, same ids.
+
+Two facts about the export were guessed wrong first and are worth recording:
+the encoder emits **`(B, D, T)`**, channels-first; and the **prediction network
+lives inside `decoder_joint`**, so there is no separate predict call.
+
+### 6.10 The first request after an idle gap costs 670 ms
+
+The worst latency defect found in this project, and invisible to every
+benchmark in it.
+
+A CUDA card downclocks when idle. Measured on the GTX 1650:
+
+| | first call | SM clock |
+|---|---|---|
+| hot, back-to-back | **39 ms** | 1590 MHz |
+| after 10 s idle | 661 ms | 1380 MHz |
+| after 30 s idle | **671 ms** | **360 MHz** |
+| immediately after that | 44 ms | — |
+
+**A 17× penalty**, decaying over the next few calls as the clock ramps.
+
+`ModelPool._warmup()` cannot help: it runs once at startup, and the card has
+long since dropped by the time a caller arrives. And a conversational service is
+*mostly idle* — so **every real user arrives after a gap and pays this**, while
+any benchmark that runs back to back keeps the card awake and never sees it.
+
+It surfaced only because a live microphone read 1.4 s where a file read 0.2 s,
+and it explains a reading that made no sense until then: the same word gave
+1.437 s and 0.208 s in consecutive sessions. Nothing acoustic — clock state.
+
+Three wrong explanations were measured and discarded first (CUDA shape warm-up,
+real-time pacing, low-energy onset). The tools written to kill them are in
+`tools/mic_onset.py`.
+
+Fixed with a keep-alive ping while idle: 8 s interval → 277 ms, 5 s → 202 ms,
+2 s → 142 ms. Default 5 s, ~1 % duty cycle, `ASR_KEEPALIVE_SEC` to change.
+
+**It does not start on a CPU provider, which does not behave this way** — so a
+CPU-only deployment simply does not have this problem. That is a genuine point
+in CPU's favour that no throughput comparison shows.
+
+### 6.11 INT8: 2.8× smaller, no measurable accuracy cost
+
+Dynamic quantisation of the SraVaani encoder, `MatMul` only — the subsampling
+convolutions stay fp32, being early layers where error propagates through all
+17 blocks.
+
+Measured on 35 s of real Hindi medical speech, CPU (i5-11300H, AVX512-VNNI):
+
+| | fp32 | int8 |
+|---|---|---|
+| encoder | 1773 MB | **638 MB** |
+| segment decode | 293 ms | **206 ms** |
+| response | 593 ms | **506 ms** |
+| **drift** | — | **0.00 % CER — byte-identical** |
+
+Identical output across all ten segments, not merely close. Compared
+fp32-against-int8 rather than against a reference transcript, so the figure is
+quantisation drift with no labelled data needed
+([`tools/compare_quantized.py`](../tools/compare_quantized.py)).
+
+Two caveats. The 1.5× on the encoder alone becomes 1.23× end to end, because the
+frontend, CTC head and joint are all still fp32. And a shared 5000-token
+vocabulary across 65 languages means per-language margins are thin — this was
+measured on Hindi, and low-resource scripts deserve their own check.
+
+### 6.12 Speech detection: the wait is the latency
+
+`segment_silence` is the largest single term in what a speaker feels, and it is
+0.3–0.5 s not because a decision needs that long but because **energy is a noisy
+signal**: you need that much of it to be sure a gap is a pause and not a breath.
+A detector that is confident sooner permits a shorter wait, so the VAD choice
+and the latency floor are the same question.
+
+Same Hindi recording, same model:
+
+| detector | `segment_silence` | segments | response |
+|---|---|---|---|
+| energy | 0.3 | 10 | 492 ms |
+| silero | 0.3 | **8** | 535 ms |
+| **silero** | **0.2** | **8** | **411 ms** |
+
+The two extra energy segments are spurious mid-phrase cuts. Energy split
+`दिन में सिर दर्द है गले में खराश है` after two words; Silero kept it whole — and
+that clause also decoded *more accurately*, having seen the whole phrase rather
+than a fragment.
+
+**Silero at 0.2 s beats energy at 0.3 s.** Better boundaries and lower latency
+together, which is not the usual shape of that trade.
+
+Energy remains the default (`ASR_VAD=silero` to switch) because every figure
+above was measured with it. A missing VAD model falls back to energy with a
+warning rather than refusing to boot.
+
+### 6.13 Where the latency ended up
+
+On CPU, same recording, cumulative:
+
+| | response | what moved it |
+|---|---|---|
+| starting point | 1379 ms | |
+| tuned config | 671 ms | `segment_silence`, `min_segment_speech`, `chunk_ms` |
+| + INT8 | 506 ms | 1.5× encoder |
+| + Silero at 0.2 s | **411 ms** | a shorter wait made safe |
+
+**3.4×.** Worth being precise about the split: the largest single contribution
+was `segment_silence` — a **policy** choice about how long to wait, not a
+compute one. Of the 411 ms remaining, **200 ms is still that wait**, so further
+model optimisation attacks a shrinking share. The next real lever is waiting
+less, not decoding faster.
 
 ---
 

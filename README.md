@@ -132,6 +132,21 @@ Windows the CUDA libraries are still taken from `torch/lib` when that is the onl
 copy on the machine — located with `find_spec` and loaded with `ctypes`, without
 importing torch. See [`PROJECT_REPORT.md` §5.4](docs/PROJECT_REPORT.md).
 
+## A second model family: SraVaani (TDT transducer)
+
+The pipeline also runs **SraVaani-1.0**, a FastConformer TDT-CTC hybrid over 65
+Indian languages. The segmenter is unchanged — it asks
+[`recognition.py`](streaming_asr/recognition.py) for *text*, so a transducer
+plugs in where CTC was without forking any of the pause logic.
+
+The hybrid pays off directly: partials run the auxiliary **CTC head at 6 ms**
+while segments run **TDT at 79 ms**, sharing one encoder forward. Partials are
+~96 % of all compute, so this is what makes a transducer affordable here.
+
+**[`docs/RUNNING_SRAVAANI.md`](docs/RUNNING_SRAVAANI.md)** takes a fresh Linux
+machine from `git clone` to a live microphone. End-to-end latency on CPU went
+1379 → 411 ms; see [`PROJECT_REPORT.md` §6.9–6.13](docs/PROJECT_REPORT.md).
+
 Two design notes for the wider system (**not implemented**):
 
 - [`docs/PROGRESSIVE_CONSUMPTION.md`](docs/PROGRESSIVE_CONSUMPTION.md) — using
