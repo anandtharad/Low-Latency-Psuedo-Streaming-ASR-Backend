@@ -73,6 +73,7 @@ def build_exportable_frontend(config) -> "torch.nn.Module":
         pad_to=config.pad_to,
         pad_value=config.pad_value,
         mel_norm=config.mel_norm,
+        center=config.center,
     )
     reference.eval()
 
@@ -106,6 +107,7 @@ def build_exportable_frontend(config) -> "torch.nn.Module":
             super().__init__()
             self.hop = hop
             self.pad = n_fft // 2
+            self.center = config.center
             self.preemph = config.preemph
             self.log_guard = float(config.log_zero_guard_value)
             self.eps = 1e-5
@@ -120,8 +122,21 @@ def build_exportable_frontend(config) -> "torch.nn.Module":
                 padded = F.pad(x, (1, 0))
                 x = x - self.preemph * padded[:, :-1]
 
-            # center=True in torch.stft is reflect padding of n_fft // 2.
-            x = F.pad(x.unsqueeze(1), (self.pad, self.pad), mode="reflect")
+            # center=True in torch.stft is reflect padding of n_fft // 2, so
+            # frame t is centred on sample t*hop. center=False starts frame 0
+            # at sample 0 instead, shifting every frame by half a window.
+            #
+            # That shift is not cosmetic. Measured on SraVaani: center=True
+            # decoded Hindi speech as fluent ENGLISH ("bs he use the wife
+            # playing"), center=False as the correct Hindi. A full-context
+            # encoder is sensitive to framing alignment, and a model sharing
+            # one vocabulary across 65 languages has enough overlap that a
+            # 16 ms misalignment lands it in the wrong language rather than
+            # in noise -- which is why it looks like a working model giving
+            # a wrong answer, not like a broken frontend.
+            x = x.unsqueeze(1)
+            if self.center:
+                x = F.pad(x, (self.pad, self.pad), mode="reflect")
 
             real = F.conv1d(x, self.cos_kernel, stride=self.hop)
             imag = F.conv1d(x, self.sin_kernel, stride=self.hop)

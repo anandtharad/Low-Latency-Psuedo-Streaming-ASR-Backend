@@ -77,6 +77,7 @@ class FilterbankFeaturesTA(nn.Module):
         pad_to: int = 0,
         pad_value: float = 0.0,
         mel_norm: str = "slaney",
+        center: bool = True,
         # Deprecated arguments; kept for config compatibility with NeMo.
         use_grads: bool = False,
         max_duration: float = 16.7,
@@ -117,6 +118,7 @@ class FilterbankFeaturesTA(nn.Module):
         self.pad_value = pad_value
         self.n_fft = n_fft
         self.nfilt = nfilt
+        self.center = center
 
         self._mel_spec_extractor: torchaudio.transforms.MelSpectrogram = (
             torchaudio.transforms.MelSpectrogram(
@@ -127,6 +129,7 @@ class FilterbankFeaturesTA(nn.Module):
                 window_fn=self.torch_windows[window],
                 mel_scale="slaney",
                 norm=mel_norm,
+                center=center,
                 n_fft=n_fft,
                 f_max=highfreq,
                 f_min=lowfreq,
@@ -157,7 +160,16 @@ class FilterbankFeaturesTA(nn.Module):
         return signals
 
     def _compute_output_lengths(self, input_lengths: torch.Tensor) -> torch.Tensor:
-        return input_lengths.div(self.hop_length, rounding_mode="floor").add(1).long()
+        # The frame count depends on the framing. With center=True the signal
+        # is padded by n_fft//2 either side, so frame 0 is centred on sample 0;
+        # with center=False frame 0 *starts* at sample 0 and the last full
+        # window must fit. Getting this wrong does not change the features --
+        # it changes the span they are normalised over, which shows up as an
+        # error that shrinks as the utterance gets longer.
+        if self.center:
+            return input_lengths.div(self.hop_length, rounding_mode="floor").add(1).long()
+        return (input_lengths - self.n_fft).div(
+            self.hop_length, rounding_mode="floor").add(1).long()
 
     def _apply_pad_to(self, features: torch.Tensor) -> torch.Tensor:
         # Only applied during training; inference needs a dynamic shape so the
@@ -259,6 +271,7 @@ def create_pre_processor(
     nb_max_freq: int = 4000,
     use_torchaudio: bool = False,
     mel_norm: str = "slaney",
+    center: bool = True,
     stft_exact_pad: bool = False,
     stft_conv: bool = False,
 ) -> FilterbankFeaturesTA:
@@ -296,6 +309,7 @@ def create_pre_processor(
         nb_augmentation_prob=nb_augmentation_prob,
         nb_max_freq=nb_max_freq,
         mel_norm=mel_norm,
+        center=center,
         stft_exact_pad=stft_exact_pad,
         stft_conv=stft_conv,
     )

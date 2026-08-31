@@ -65,6 +65,17 @@ class PreprocessingConfig:
     log_zero_guard_type: str = "add"
     log_zero_guard_value: float = 2 ** -24
     dither: float = 1e-5
+    #: STFT framing. True pads by ``n_fft // 2`` so frame t is centred on
+    #: sample ``t*hop``; False starts frame 0 at sample 0, half a window
+    #: earlier.
+    #:
+    #: Must match what the model's export was built against. Measured on
+    #: SraVaani: with center=True a hard recording decoded as fluent
+    #: ENGLISH and a clean one lost a word; center=False matched the
+    #: vendor reference to 2e-6. Nothing raises either way -- the features
+    #: stay plausible -- so the wrong choice looks like a working model
+    #: answering badly, and survives clean-audio testing.
+    center: bool = True
     pad_to: int = 0
     pad_value: float = 0.0
     mel_norm: str = "slaney"
