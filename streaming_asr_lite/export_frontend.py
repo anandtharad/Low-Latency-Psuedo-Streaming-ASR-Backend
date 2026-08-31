@@ -245,6 +245,12 @@ def main() -> int:
     parser.add_argument("--tolerance", type=float, default=1e-3,
                         help="max acceptable absolute deviation, in units of "
                              "feature standard deviations")
+    parser.add_argument("--no-center", action="store_true",
+                        help="frame from sample 0 instead of padding by "
+                             "n_fft//2. Must match the model's own export: "
+                             "SraVaani needs this, and getting it wrong decodes "
+                             "Hindi as English rather than raising. Check with "
+                             "tools/inspect_checkpoint.py.")
     parser.add_argument("--features", type=int, default=None,
                         help="mel bands. Must match the model's own "
                              "preprocessor: 80 for Conformer-large, 128 for "
@@ -264,6 +270,8 @@ def main() -> int:
     config = PreprocessingConfig()
     if args.features is not None:
         config = replace(config, features=args.features)
+    if args.no_center:
+        config = replace(config, center=False)
     print(f"frontend: {config.features} mels, {config.n_fft}-point FFT, "
           f"{config.n_window_size}/{config.n_window_stride} window/hop\n")
 
