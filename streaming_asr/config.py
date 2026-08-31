@@ -172,8 +172,24 @@ class SegmentationConfig:
     max_segment_duration: float = 10.0
     #: Speech shorter than this is a blip, not a segment.
     min_segment_speech: float = 0.2
-    #: RMS above which a chunk counts as speech.
+    #: RMS above which a chunk counts as speech. Only consulted by the energy
+    #: detector, and specific to a microphone, gain and room -- which is the
+    #: reason the alternative exists.
     energy_threshold: float = 0.005
+    #: Which speech detector to use: "energy" or "silero".
+    #:
+    #: Kept at "energy" because every figure in ``PROJECT_REPORT.md`` was
+    #: measured with it. "silero" classifies speech rather than loudness, so it
+    #: removes the per-environment threshold -- and because it is confident
+    #: sooner, it is what makes a shorter ``segment_silence`` safe. That wait is
+    #: the largest single term in the latency a speaker feels.
+    detector: str = "energy"
+    #: Speech probability above which Silero calls a frame speech. Released at
+    #: 0.7x this, following Silero's own convention.
+    vad_threshold: float = 0.5
+    #: Path to a Silero VAD ONNX file. Empty locates the one shipped with the
+    #: ``silero-vad`` package.
+    vad_model_path: str = ""
     #: Audio retained across a cut so the next segment does not start clipped.
     speech_pad: float = 0.2
 

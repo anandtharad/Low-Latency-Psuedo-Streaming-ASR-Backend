@@ -142,6 +142,9 @@ def config_from_env() -> StreamingASRConfig:
             max_segment_duration=_get_float("MAX_SEGMENT_SEC", 10.0),
             min_segment_speech=_get_float("MIN_SEGMENT_SPEECH", 0.2),
             energy_threshold=_get_float("ENERGY_THRESHOLD", 0.005),
+            detector=_get("VAD", "energy"),
+            vad_threshold=_get_float("VAD_THRESHOLD", 0.5),
+            vad_model_path=_get("VAD_MODEL", "") or "",
         ),
     }
 

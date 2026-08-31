@@ -37,38 +37,18 @@ from streaming_asr.decoding.greedy_ctc import GreedyCTCDecoder
 from streaming_asr.events import ASREvent, ASREventType
 from streaming_asr.metrics import MetricsCollector
 from streaming_asr.recognition import CTCRecognizer, Recognizer
+from streaming_asr.vad import EnergyDetector, build_detector
+
+#: Back-compat: this name was the concrete energy detector before the
+#: implementations were split. It stays bound to that, not to the
+#: protocol, so existing callers keep constructing something real.
+SpeechDetector = EnergyDetector
 from streaming_asr_lite.engine import LiteONNXEngine
 from streaming_asr_lite.frontend import OnnxMelFrontend
 
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[ASREvent], None]
-
-
-class SpeechDetector:
-    """Per-chunk speech/silence classification with hysteresis.
-
-    Speech is entered at ``threshold`` and only left at half of it, so a single
-    dipped chunk mid-word cannot read as a pause and split the segment.
-    """
-
-    def __init__(self, threshold: float = 0.005) -> None:
-        self.threshold = threshold
-        self.release = threshold * 0.5
-        self._in_speech = False
-
-    def reset(self) -> None:
-        self._in_speech = False
-
-    def update(self, chunk: np.ndarray) -> tuple[bool, float]:
-        if chunk.size == 0:
-            return False, 0.0
-        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
-        if self._in_speech:
-            self._in_speech = rms >= self.release
-        else:
-            self._in_speech = rms >= self.threshold
-        return self._in_speech, rms
 
 
 @dataclass
@@ -154,7 +134,7 @@ class LiteSegmentedPipeline:
             final_decoder=lambda: self.final_decoder,
             use_final_beam=lambda: self.config.final_beam_decode,
         )
-        self.detector = SpeechDetector(threshold=self.settings.energy_threshold)
+        self.detector = build_detector(self.settings, config.sample_rate)
 
         self.metrics = MetricsCollector()
         self.metrics.segment_silence = self.settings.segment_silence

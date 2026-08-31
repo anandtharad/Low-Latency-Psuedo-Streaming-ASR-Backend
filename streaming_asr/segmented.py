@@ -47,40 +47,16 @@ from streaming_asr.inference.onnx_engine import ONNXASREngine
 from streaming_asr.metrics import MetricsCollector
 from streaming_asr.preprocessing.filterbank import Preprocessor
 from streaming_asr.recognition import CTCRecognizer, Recognizer
+from streaming_asr.vad import EnergyDetector, build_detector
+
+#: Back-compat: this name was the concrete energy detector before the
+#: implementations were split. It stays bound to that, not to the
+#: protocol, so existing callers keep constructing something real.
+SpeechDetector = EnergyDetector
 
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[ASREvent], None]
-
-
-class SpeechDetector:
-    """Per-chunk speech/silence classification with hysteresis.
-
-    Hysteresis matters more here than in a plain endpoint detector: a single
-    dipped chunk in the middle of a word must not read as a pause and split a
-    segment mid-word, which is exactly the boundary this design exists to
-    avoid. Speech is entered at ``threshold`` and only left at half of it.
-    """
-
-    def __init__(self, threshold: float = 0.005, sample_rate: int = 16000) -> None:
-        self.threshold = threshold
-        self.release = threshold * 0.5
-        self.sample_rate = sample_rate
-        self._in_speech = False
-
-    def reset(self) -> None:
-        self._in_speech = False
-
-    def update(self, chunk: np.ndarray) -> tuple[bool, float]:
-        """Return ``(is_speech, rms)`` for one chunk."""
-        if chunk.size == 0:
-            return False, 0.0
-        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
-        if self._in_speech:
-            self._in_speech = rms >= self.release
-        else:
-            self._in_speech = rms >= self.threshold
-        return self._in_speech, rms
 
 
 @dataclass
@@ -152,9 +128,7 @@ class SegmentedASRPipeline:
             final_decoder=lambda: self.final_decoder,
             use_final_beam=lambda: self.config.final_beam_decode,
         )
-        self.detector = SpeechDetector(
-            threshold=self.settings.energy_threshold, sample_rate=config.sample_rate
-        )
+        self.detector = build_detector(self.settings, config.sample_rate)
 
         self.metrics = MetricsCollector()
         self.metrics.on_gpu = self.placement.on_cuda or engine.on_cuda

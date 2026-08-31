@@ -23,6 +23,17 @@ onnxruntime>=1.16
 # GPU utilisation / memory in the metrics output
 # pynvml
 
+# Trained speech detection (ASR_VAD=silero). Optional: without it the pipeline
+# uses the energy detector, whose threshold is specific to a microphone, gain
+# and room. Ships its own ONNX weights and needs no torch at runtime.
+#
+# Worth it for more than robustness: because it is confident sooner than an RMS
+# gate, it permits a shorter ASR_SEGMENT_SILENCE -- the largest single term in
+# the latency a speaker feels. Measured on a Hindi recording, energy at 0.3 s
+# gave 492 ms response and split two phrases mid-clause; silero at 0.2 s gave
+# 411 ms and split neither.
+# silero-vad>=5.1
+
 # Final beam + KenLM decoding (primary backend, matches the reference).
 # flashlight-text has no Windows wheel; on Windows the pipeline falls back to
 # the LM-free pure-Python beam decoder and says so loudly.
