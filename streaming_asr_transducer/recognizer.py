@@ -85,6 +85,7 @@ class TDTRecognizer:
         self._greedy_ctc = GreedyCTCDecoder(
             vocabulary=self.vocabulary, blank_id=self.blank_id
         )
+        self._check_frontend_matches_encoder()
         self.partials_use_ctc = partials_use_ctc and engine.ctc is not None
         if partials_use_ctc and engine.ctc is None:
             logger.warning(
@@ -92,6 +93,35 @@ class TDTRecognizer:
                 "partials will run the transducer, which costs a joint call per "
                 "encoder frame"
             )
+
+    def _check_frontend_matches_encoder(self) -> None:
+        """Refuse an 80-mel frontend on a 128-mel model.
+
+        This is the check that was missing. A mel-count or framing mismatch
+        produces plausible features and no error -- the model simply answers
+        badly, and on a checkpoint covering 65 languages it answers badly *in
+        another language*, which reads as a model problem rather than a
+        configuration one. It cost most of a day.
+
+        The encoder declares its expected feature count in its own input shape,
+        and the frontend knows what it emits, so this one is free to verify.
+        """
+        expected = None
+        for tensor in self.engine.encoder.get_inputs():
+            if len(tensor.shape) == 3 and isinstance(tensor.shape[1], int):
+                expected = tensor.shape[1]
+                break
+        produced = getattr(self.frontend, "n_mels", None)
+        if expected is None or produced is None:
+            return
+        if expected != produced:
+            raise ValueError(
+                f"frontend produces {produced} mel bands but the encoder expects "
+                f"{expected}. Re-export it with "
+                f"`--features {expected}`. Left alone this raises nothing and "
+                f"silently degrades recognition."
+            )
+        logger.info("frontend matches encoder: %d mel bands", produced)
 
     # ---- Recognizer -----------------------------------------------------
 

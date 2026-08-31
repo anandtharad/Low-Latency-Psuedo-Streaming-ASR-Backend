@@ -189,6 +189,12 @@ def server_settings() -> dict[str, Any]:
         # GPU provider, where an idle card downclocks and costs the first
         # caller ~670 ms; CPU does not behave this way.
         "keepalive_seconds": _get_float("KEEPALIVE_SEC", 5.0),
+        # Diagnostic recording: the audio each span was decoded from, plus
+        # the configuration that produced its features. Off by default --
+        # a conversation archive belongs in the orchestrating service, which
+        # owns retention and consent.
+        "record_dir": _get("RECORD_DIR"),
+        "record_partials": _get_bool("RECORD_PARTIALS", False),
         "max_upload_seconds": _get_float("MAX_UPLOAD_SEC", 300.0),
         "log_level": _get("LOG_LEVEL", "info"),
     }

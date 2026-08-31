@@ -87,6 +87,8 @@ class ModelPool:
         max_concurrent_streams: int = 4,
         transducer_dir: Optional[str] = None,
         keepalive_seconds: float = 5.0,
+        record_dir: Optional[str] = None,
+        record_partials: bool = False,
     ) -> None:
         started = time.perf_counter()
         self.config = config
@@ -95,6 +97,8 @@ class ModelPool:
         self.engine = None
         self._keepalive = None
         self._keepalive_stop: Optional[threading.Event] = None
+        self.record_dir = record_dir
+        self.record_partials = record_partials
         self.placement = None
         self._final_decoder: Optional[FinalDecoder] = None
 
@@ -232,7 +236,9 @@ class ModelPool:
         first caller pays for it and sees a latency spike that has nothing to do
         with their audio.
         """
-        pipeline = self.new_pipeline()
+        # Not recorded: warm-up decodes silence, and a session directory per
+        # restart containing nothing but a manifest is noise.
+        pipeline = self.new_pipeline(record=False)
         pipeline.warmup(iterations=2)
 
     # ---- per-stream state ------------------------------------------------
@@ -253,7 +259,7 @@ class ModelPool:
             "auxiliary CTC" if self.recognizer.partials_use_ctc else "transducer",
         )
 
-    def new_pipeline(self):
+    def new_pipeline(self, record: bool = True):
         """Create an isolated pipeline sharing the loaded model.
 
         The engine and decoder are shared; all per-stream state is not.
@@ -261,10 +267,27 @@ class ModelPool:
         from streaming_asr_lite.factory import build_pipeline
 
         if self.recognizer is not None:
-            return build_pipeline(self.config, recognizer=self.recognizer)
-        return build_pipeline(
-            self.config, engine=self.engine, final_decoder=self._final_decoder
-        )
+            pipeline = build_pipeline(self.config, recognizer=self.recognizer)
+        else:
+            pipeline = build_pipeline(
+                self.config, engine=self.engine, final_decoder=self._final_decoder
+            )
+
+        if self.record_dir and record:
+            # Wrapped after construction rather than passed in, because the CTC
+            # path builds its own recogniser internally. Doing it here covers
+            # both, and gives each stream its own session directory -- the pool's
+            # recogniser is shared, so wrapping that would interleave callers.
+            from streaming_asr.recording import RecordingRecognizer, recording_context
+
+            pipeline.recognizer = RecordingRecognizer(
+                pipeline.recognizer,
+                directory=self.record_dir,
+                context=recording_context(self.config, pipeline.recognizer),
+                save_partials=self.record_partials,
+                sample_rate=self.config.sample_rate,
+            )
+        return pipeline
 
     # ---- admission control ----------------------------------------------
 

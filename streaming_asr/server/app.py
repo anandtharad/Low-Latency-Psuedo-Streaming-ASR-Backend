@@ -60,6 +60,8 @@ async def lifespan(app: FastAPI):
         max_concurrent_streams=settings["max_concurrent_streams"],
         transducer_dir=settings.get("transducer_dir"),
         keepalive_seconds=settings.get("keepalive_seconds", 5.0),
+        record_dir=settings.get("record_dir"),
+        record_partials=settings.get("record_partials", False),
     )
     logger.info(
         "Service ready on %s:%s (%d concurrent streams max)",
